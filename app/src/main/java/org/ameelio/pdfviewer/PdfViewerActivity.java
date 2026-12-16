@@ -2,7 +2,9 @@ package org.ameelio.pdfviewer;
 
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.pdf.PdfRenderer;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -28,6 +30,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class PdfViewerActivity extends AppCompatActivity {
 
@@ -39,8 +42,12 @@ public class PdfViewerActivity extends AppCompatActivity {
     private ImageButton zoomOutButton;
     private RecyclerView recyclerView;
     private TextView errorText;
-    private PdfRenderer pdfRenderer;
-    private ParcelFileDescriptor parcelFileDescriptor;
+    private PageRenderClient renderClient;
+    private int pageCount;
+    // Bumped for every opened document, so that late results from an older one are dropped
+    private int documentGeneration;
+    private float pageAspectRatio = 1.29f;
+    private Bitmap loadingPage;
     private ActivityResultLauncher<Intent> filePickerLauncher;
     private PdfPageAdapter adapter;
     private final ZoomCoordinator zoomCoordinator = new ZoomCoordinator();
@@ -61,6 +68,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         setContentView(R.layout.activity_pdf_viewer);
 
         setupActionBar();
+        renderClient = new PageRenderClient(this);
 
         selectFileButton = findViewById(R.id.selectFileButton);
         resetZoomButton = findViewById(R.id.resetZoomButton);
@@ -185,66 +193,53 @@ public class PdfViewerActivity extends AppCompatActivity {
 
     private void openPdf(Uri uri) {
         Log.i(TAG, "Attempting to open PDF: " + uri);
-        logMemoryInfo("Before opening PDF");
 
-        ParcelFileDescriptor newParcelFileDescriptor = null;
-        PdfRenderer newPdfRenderer = null;
-        long openedFileSizeBytes = -1;
-
+        ParcelFileDescriptor descriptor;
         try {
-            newParcelFileDescriptor = getContentResolver().openFileDescriptor(uri, "r");
-            if (newParcelFileDescriptor == null) {
-                String errorMsg = "Failed to open file descriptor for PDF";
-                Log.e(TAG, errorMsg);
-                showError(errorMsg);
-                return;
+            descriptor = getContentResolver().openFileDescriptor(uri, "r");
+        } catch (FileNotFoundException e) {
+            showOpenError("PDF file not found: " + e.getMessage(), e);
+            return;
+        } catch (SecurityException e) {
+            showOpenError("Permission denied to access PDF: " + e.getMessage(), e);
+            return;
+        } catch (Exception e) {
+            showOpenError("Unexpected error opening PDF: " + e.getClass().getSimpleName()
+                    + ": " + e.getMessage(), e);
+            return;
+        }
+        if (descriptor == null) {
+            showError("Failed to open file descriptor for PDF");
+            return;
+        }
+        Log.i(TAG, "PDF file size: " + descriptor.getStatSize() + " bytes");
+
+        renderClient.open(descriptor, new PageRenderClient.OpenCallback() {
+            @Override
+            public void onOpened(int openedPageCount) {
+                if (isDestroyed()) {
+                    return;
+                }
+                Log.i(TAG, "PDF opened successfully. Pages: " + openedPageCount);
+                documentGeneration++;
+                pageCount = openedPageCount;
+                clearBitmapCache();
+                hideFileSelector();
+                setupRecyclerView();
             }
 
-            openedFileSizeBytes = newParcelFileDescriptor.getStatSize();
-            Log.i(TAG, "PDF file size: " + openedFileSizeBytes + " bytes (" +
-                    (openedFileSizeBytes / 1024 / 1024) + " MB)");
+            @Override
+            public void onError(Exception error) {
+                if (!isDestroyed()) {
+                    showOpenError("Error reading PDF file: " + error.getMessage(), error);
+                }
+            }
+        });
+    }
 
-            newPdfRenderer = new PdfRenderer(newParcelFileDescriptor);
-            int pageCount = newPdfRenderer.getPageCount();
-            Log.i(TAG, "PDF opened successfully. Pages: " + pageCount);
-
-            replaceRenderer(newPdfRenderer, newParcelFileDescriptor);
-            newPdfRenderer = null;
-            newParcelFileDescriptor = null;
-
-            logMemoryInfo("After opening PDF");
-            hideFileSelector();
-            setupRecyclerView();
-        } catch (FileNotFoundException e) {
-            String errorMsg = "PDF file not found: " + e.getMessage();
-            Log.e(TAG, errorMsg, e);
-            showError(errorMsg);
-        } catch (SecurityException e) {
-            String errorMsg = "Permission denied to access PDF: " + e.getMessage();
-            Log.e(TAG, errorMsg, e);
-            showError(errorMsg);
-        } catch (IOException e) {
-            String errorMsg = "Error reading PDF file: " + e.getMessage();
-            Log.e(TAG, errorMsg, e);
-            showError(errorMsg);
-        } catch (OutOfMemoryError e) {
-            String errorMsg = "Out of memory loading PDF. File may be too large.\nSize: " +
-                    (openedFileSizeBytes > 0 ? (openedFileSizeBytes / 1024 / 1024) + " MB" : "unknown");
-            Log.e(TAG, errorMsg, e);
-            logMemoryInfo("After OOM");
-            showError(errorMsg);
-
-            // Clean up on OOM
-            clearBitmapCache();
-            System.gc();
-        } catch (Exception e) {
-            String errorMsg = "Unexpected error opening PDF: " + e.getClass().getSimpleName() + ": " + e.getMessage();
-            Log.e(TAG, errorMsg, e);
-            showError(errorMsg);
-        } finally {
-            closeQuietly(newPdfRenderer);
-            closeQuietly(newParcelFileDescriptor);
-        }
+    private void showOpenError(String message, Exception error) {
+        Log.e(TAG, message, error);
+        showError(message);
     }
 
     private void hideFileSelector() {
@@ -259,7 +254,6 @@ public class PdfViewerActivity extends AppCompatActivity {
 
     private void setupRecyclerView() {
         try {
-            int pageCount = pdfRenderer.getPageCount();
             Log.i(TAG, "Setting up RecyclerView for " + pageCount + " pages");
 
             adapter = new PdfPageAdapter(zoomCoordinator);
@@ -323,7 +317,7 @@ public class PdfViewerActivity extends AppCompatActivity {
 
         @Override
         public int getItemCount() {
-            return pdfRenderer != null ? pdfRenderer.getPageCount() : 0;
+            return pageCount;
         }
 
         @Override
@@ -347,39 +341,43 @@ public class PdfViewerActivity extends AppCompatActivity {
         @Override
         public void onBindViewHolder(PageViewHolder holder, int position) {
             Log.d(TAG, "Binding page " + position);
-            logMemoryInfo("Before binding page " + position);
+            holder.wantedPage.set(position);
 
-            // Check cache first
-            Bitmap bitmap = bitmapCache.get(position);
+            Bitmap cached = bitmapCache.get(position);
+            if (cached != null) {
+                holder.imageView.setImageBitmap(cached);
+                return;
+            }
 
-            if (bitmap == null || bitmap.isRecycled()) {
-                // Render the page
-                bitmap = renderPage(position);
+            // Takes up a page's worth of space until the real one arrives
+            holder.imageView.setImageBitmap(loadingPage());
+            int generation = documentGeneration;
+            renderClient.render(position, renderWidth(), MAX_RENDER_DIMENSION,
+                    () -> holder.wantedPage.get() == position,
+                    bitmap -> showPage(holder, position, generation, bitmap));
+        }
 
-                if (bitmap != null) {
-                    bitmapCache.put(position, bitmap);
-
-                    // Limit cache size
-                    if (bitmapCache.size() > MAX_CACHED_PAGES) {
-                        cleanupOldestCacheEntry();
-                    }
+        private void showPage(PageViewHolder holder, int position, int generation, Bitmap bitmap) {
+            if (generation != documentGeneration || isDestroyed()) {
+                return;
+            }
+            if (bitmap != null) {
+                pageAspectRatio = (float) bitmap.getHeight() / bitmap.getWidth();
+                bitmapCache.put(position, bitmap);
+                if (bitmapCache.size() > MAX_CACHED_PAGES) {
+                    cleanupOldestCacheEntry();
                 }
             }
-
-            if (bitmap != null) {
-                holder.imageView.setImageBitmap(bitmap);
-                Log.d(TAG, "Page " + position + " bound successfully. Cache size: " + bitmapCache.size());
-            } else {
-                holder.imageView.setImageDrawable(null);
-                Log.w(TAG, "Failed to render page " + position);
+            if (holder.wantedPage.get() == position) {
+                holder.imageView.setImageBitmap(bitmap != null ? bitmap : unavailablePage());
             }
-
-            logMemoryInfo("After binding page " + position);
+            logMemoryInfo("After rendering page " + position);
         }
 
         @Override
         public void onViewRecycled(PageViewHolder holder) {
             super.onViewRecycled(holder);
+            holder.wantedPage.set(RecyclerView.NO_POSITION);
             // Clear the image to free memory when view is recycled
             holder.imageView.setImageDrawable(null);
             Log.d(TAG, "ViewHolder recycled");
@@ -387,6 +385,8 @@ public class PdfViewerActivity extends AppCompatActivity {
 
         class PageViewHolder extends RecyclerView.ViewHolder {
             ZoomableImageView imageView;
+            // The page this view is showing; read by the render thread
+            final AtomicInteger wantedPage = new AtomicInteger(RecyclerView.NO_POSITION);
 
             PageViewHolder(ZoomableImageView itemView) {
                 super(itemView);
@@ -395,68 +395,40 @@ public class PdfViewerActivity extends AppCompatActivity {
         }
     }
 
-    private Bitmap renderPage(int pageIndex) {
-        if (pdfRenderer == null) {
-            Log.e(TAG, "PDF renderer is null");
-            return null;
+    private int renderWidth() {
+        return getResources().getDisplayMetrics().widthPixels - 32;
+    }
+
+    private Bitmap blankPage() {
+        int width = Math.min(renderWidth(), MAX_RENDER_DIMENSION);
+        int height = Math.min((int) (width * pageAspectRatio), MAX_RENDER_DIMENSION);
+        Bitmap bitmap = Bitmap.createBitmap(
+                Math.max(1, width), Math.max(1, height), Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.WHITE);
+        return bitmap;
+    }
+
+    private Bitmap loadingPage() {
+        if (loadingPage == null) {
+            loadingPage = blankPage();
         }
+        return loadingPage;
+    }
 
-        try {
-            PdfRenderer.Page page = pdfRenderer.openPage(pageIndex);
-
-            int width = page.getWidth();
-            int height = page.getHeight();
-
-            Log.d(TAG, String.format("Page %d native size: %dx%d (%.1f MP)",
-                    pageIndex, width, height, (width * height) / 1000000.0));
-
-            // Calculate target dimensions with aggressive downsampling for large pages
-            int screenWidth = getResources().getDisplayMetrics().widthPixels - 32;
-
-            // Start with screen width
-            int targetWidth = screenWidth;
-            float scale = (float) targetWidth / width;
-            int targetHeight = (int) (height * scale);
-
-            // Apply maximum dimension limit to prevent OOM
-            if (targetWidth > MAX_RENDER_DIMENSION || targetHeight > MAX_RENDER_DIMENSION) {
-                float maxScale = Math.min(
-                        (float) MAX_RENDER_DIMENSION / targetWidth,
-                        (float) MAX_RENDER_DIMENSION / targetHeight
-                );
-                targetWidth = (int) (targetWidth * maxScale);
-                targetHeight = (int) (targetHeight * maxScale);
-                Log.w(TAG, "Page " + pageIndex + " downsampled to fit max dimension limit");
-            }
-
-            long bitmapBytes = (long) targetWidth * targetHeight * 4;
-            Log.d(TAG, String.format("Page %d rendering at %dx%d = %.1f MB (scale: %.2f)",
-                    pageIndex, targetWidth, targetHeight, bitmapBytes / 1024.0 / 1024.0,
-                    (float) targetWidth / width));
-
-            Bitmap bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-
-            page.close();
-            return bitmap;
-
-        } catch (OutOfMemoryError e) {
-            Log.e(TAG, "Out of memory rendering page " + pageIndex, e);
-            logMemoryInfo("OOM during render");
-            clearBitmapCache();
-            System.gc();
-            return null;
-        } catch (IllegalStateException e) {
-            Log.e(TAG, "IllegalStateException rendering page " + pageIndex + ": " + e.getMessage(), e);
-            return null;
-        } catch (Exception e) {
-            Log.e(TAG, "Error rendering page " + pageIndex + ": " + e.getMessage(), e);
-            return null;
-        }
+    /** Shown in place of a page that needs more memory than the device can spare. */
+    private Bitmap unavailablePage() {
+        Bitmap bitmap = blankPage();
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(Color.DKGRAY);
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(16 * getResources().getDisplayMetrics().scaledDensity);
+        new Canvas(bitmap).drawText(getString(R.string.page_unavailable),
+                bitmap.getWidth() / 2f, bitmap.getHeight() / 2f, paint);
+        return bitmap;
     }
 
     private void cleanupDistantPages() {
-        if (recyclerView == null || recyclerView.getLayoutManager() == null || pdfRenderer == null) return;
+        if (recyclerView == null || recyclerView.getLayoutManager() == null || pageCount == 0) return;
 
         LinearLayoutManager layoutManager = (LinearLayoutManager) recyclerView.getLayoutManager();
         int firstVisible = layoutManager.findFirstVisibleItemPosition();
@@ -468,7 +440,7 @@ public class PdfViewerActivity extends AppCompatActivity {
 
         // Keep a buffer of 2 pages on each side
         int keepStart = Math.max(0, firstVisible - 2);
-        int keepEnd = Math.min(pdfRenderer.getPageCount() - 1, lastVisible + 2);
+        int keepEnd = Math.min(pageCount - 1, lastVisible + 2);
 
         // Remove cached pages outside the keep range
         // BUT DON'T RECYCLE - just remove from cache
@@ -504,55 +476,6 @@ public class PdfViewerActivity extends AppCompatActivity {
         bitmapCache.clear();
     }
 
-    private void closeQuietly(PdfRenderer renderer) {
-        if (renderer != null) {
-            try {
-                renderer.close();
-            } catch (Exception e) {
-                Log.w(TAG, "Error closing PdfRenderer: " + e.getMessage(), e);
-            }
-        }
-    }
-
-    private void closeQuietly(ParcelFileDescriptor descriptor) {
-        if (descriptor != null) {
-            try {
-                descriptor.close();
-            } catch (IOException e) {
-                Log.w(TAG, "Error closing ParcelFileDescriptor: " + e.getMessage(), e);
-            }
-        }
-    }
-
-    private void replaceRenderer(PdfRenderer newRenderer, ParcelFileDescriptor newDescriptor) {
-        clearBitmapCache();
-        closeCurrentRenderer();
-        pdfRenderer = newRenderer;
-        parcelFileDescriptor = newDescriptor;
-    }
-
-    private void closeCurrentRenderer() {
-        if (pdfRenderer != null) {
-            try {
-                pdfRenderer.close();
-            } catch (Exception e) {
-                Log.w(TAG, "Error closing current PdfRenderer: " + e.getMessage(), e);
-            }
-            pdfRenderer = null;
-            Log.d(TAG, "PDF renderer closed");
-        }
-
-        if (parcelFileDescriptor != null) {
-            try {
-                parcelFileDescriptor.close();
-            } catch (IOException e) {
-                Log.e(TAG, "Error closing file descriptor: " + e.getMessage(), e);
-            }
-            parcelFileDescriptor = null;
-            Log.d(TAG, "File descriptor closed");
-        }
-    }
-
     private void logMemoryInfo(String context) {
         Runtime runtime = Runtime.getRuntime();
         long usedMemory = (runtime.totalMemory() - runtime.freeMemory()) / 1024 / 1024;
@@ -573,7 +496,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         }
         clearBitmapCache();
 
-        closeCurrentRenderer();
+        renderClient.close();
     }
 
     private void resetZoomToDefault() {

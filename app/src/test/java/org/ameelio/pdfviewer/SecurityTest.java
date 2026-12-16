@@ -198,6 +198,16 @@ public class SecurityTest {
     }
 
     @Test
+    public void testRendererServiceIsPrivateAndIsolated() throws Exception {
+        android.content.pm.ServiceInfo service = context.getPackageManager().getServiceInfo(
+                new android.content.ComponentName(context, PageRenderService.class), 0);
+
+        assertFalse("Renderer must not be exported", service.exported);
+        assertTrue("Renderer must run sandboxed",
+                (service.flags & android.content.pm.ServiceInfo.FLAG_ISOLATED_PROCESS) != 0);
+    }
+
+    @Test
     public void testNoActivityStateRetention() {
         // Test that activity state is not retained across recreations
         Bundle initialState = new Bundle();

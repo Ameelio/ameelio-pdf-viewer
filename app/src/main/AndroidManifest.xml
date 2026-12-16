@@ -43,6 +43,13 @@
             </intent-filter>
             
         </activity>
+
+        <!-- Parses PDFs away from the UI, sandboxed and without any of the app's permissions -->
+        <service
+            android:name=".PageRenderService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":renderer" />
         
     </application>
     

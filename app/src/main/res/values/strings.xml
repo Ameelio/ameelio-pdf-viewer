@@ -4,4 +4,5 @@
     <string name="reset_zoom">Reset Zoom</string>
     <string name="zoom_in">Zoom In</string>
     <string name="zoom_out">Zoom Out</string>
+    <string name="page_unavailable">This page cannot be displayed</string>
 </resources>
