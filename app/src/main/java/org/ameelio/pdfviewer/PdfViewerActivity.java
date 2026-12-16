@@ -1,18 +1,23 @@
 package org.ameelio.pdfviewer;
 
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.ImageButton;
 import android.widget.ImageView;
@@ -27,8 +32,10 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -62,7 +69,22 @@ public class PdfViewerActivity extends AppCompatActivity {
     private static final float MIN_SCALE = ZoomCoordinator.MIN_SCALE;
     private static final float MAX_SCALE = ZoomCoordinator.MAX_SCALE;
     private static final float ZOOM_STEP = 0.25f;
+    // How long a resumed page must stay up before it is trusted again
+    private static final long RESUME_CONFIRM_DELAY_MS = 5000;
+    private final Runnable confirmResumePosition = this::saveReadingPosition;
     private View zoomControlsContainer;
+
+    // Resume and search
+    private ReadingPositionStore positionStore;
+    private String currentFileName;
+    private Uri currentUri;
+    private final PdfSearcher searcher = new PdfSearcher();
+    private final SearchResults searchResults = new SearchResults();
+    private ImageButton searchButton;
+    private View searchBar;
+    private SearchQueryField searchField;
+    private TextView searchStatus;
+    private String submittedQuery = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -138,7 +160,165 @@ public class PdfViewerActivity extends AppCompatActivity {
             });
         }
 
+        positionStore = new ReadingPositionStore(this);
+        setupSearch();
+
         handleIncomingIntent(getIntent());
+    }
+
+    private void setupSearch() {
+        searchButton = findViewById(R.id.searchButton);
+        searchBar = findViewById(R.id.searchBar);
+        searchField = findViewById(R.id.searchField);
+        searchStatus = findViewById(R.id.searchStatus);
+
+        searchButton.setOnClickListener(v -> openSearch());
+        findViewById(R.id.searchCloseButton).setOnClickListener(v -> closeSearch());
+        findViewById(R.id.searchNextButton).setOnClickListener(v -> showMatch(searchResults.next()));
+        findViewById(R.id.searchPreviousButton)
+                .setOnClickListener(v -> showMatch(searchResults.previous()));
+        searchField.setOnEditorActionListener((view, actionId, event) -> {
+            boolean enterPressed = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (actionId != EditorInfo.IME_ACTION_SEARCH && !enterPressed) {
+                return false;
+            }
+            submitSearch();
+            return true;
+        });
+    }
+
+    private void openSearch() {
+        searchBar.setVisibility(View.VISIBLE);
+        searchField.requestFocus();
+        getSystemService(InputMethodManager.class)
+                .showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    /** Hides the search bar and forgets the query and its matches. */
+    private void closeSearch() {
+        searcher.cancel();
+        searchResults.clear();
+        submittedQuery = "";
+        searchField.setText("");
+        searchStatus.setText("");
+        hideKeyboard();
+        searchBar.setVisibility(View.GONE);
+        refreshHighlights();
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager inputMethodManager =
+                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        inputMethodManager.hideSoftInputFromWindow(searchField.getWindowToken(), 0);
+    }
+
+    private void submitSearch() {
+        String query = searchField.getText().toString().trim();
+        hideKeyboard();
+        if (query.equals(submittedQuery) && searchResults.size() > 0) {
+            showMatch(searchResults.next());
+            return;
+        }
+        searcher.cancel();
+        searchResults.clear();
+        submittedQuery = query;
+        refreshHighlights();
+        if (query.isEmpty() || currentUri == null) {
+            searchStatus.setText("");
+            return;
+        }
+        searchStatus.setText(R.string.search_searching);
+        searcher.search(getContentResolver(), currentUri, query, this::onSearchMatches);
+    }
+
+    private void onSearchMatches(List<SearchResults.Match> matches, boolean finished, boolean failed) {
+        boolean hadMatches = searchResults.size() > 0;
+        searchResults.addAll(matches);
+        if (!hadMatches && searchResults.size() > 0) {
+            showMatch(searchResults.current());
+        } else {
+            refreshHighlights();
+        }
+        if (failed) {
+            searchStatus.setText(R.string.search_failed);
+        } else if (searchResults.size() > 0) {
+            updateSearchPosition();
+        } else if (finished) {
+            searchStatus.setText(R.string.search_no_matches);
+        }
+    }
+
+    private void updateSearchPosition() {
+        searchStatus.setText(getString(R.string.search_position,
+                searchResults.currentNumber(), searchResults.size()));
+    }
+
+    private void showMatch(SearchResults.Match match) {
+        if (match == null) {
+            return;
+        }
+        // Zoomed in, the match could end up outside the visible area.
+        if (zoomCoordinator.getCurrentScale() > 1f) {
+            resetZoomToDefault();
+        }
+        float top = match.bounds.isEmpty() ? 0f : match.bounds.get(0).top;
+        int offset = recyclerView.getHeight() / 3 - (int) (top * displayScale(match));
+        ((LinearLayoutManager) recyclerView.getLayoutManager())
+                .scrollToPositionWithOffset(match.page, Math.min(0, offset));
+        refreshHighlights();
+        updateSearchPosition();
+    }
+
+    /** Screen pixels per page unit, following the sizing in {@link PageRenderService}. */
+    private float displayScale(SearchResults.Match match) {
+        float screenFit = (getResources().getDisplayMetrics().widthPixels - 32f) / match.pageWidth;
+        return Math.min(screenFit, (float) MAX_RENDER_DIMENSION
+                / Math.max(match.pageWidth, match.pageHeight));
+    }
+
+    private void refreshHighlights() {
+        for (int i = 0; i < recyclerView.getChildCount(); i++) {
+            View child = recyclerView.getChildAt(i);
+            applyHighlights((ZoomableImageView) child, recyclerView.getChildAdapterPosition(child));
+        }
+    }
+
+    private void applyHighlights(ZoomableImageView view, int page) {
+        List<RectF> others = new ArrayList<>();
+        List<RectF> current = new ArrayList<>();
+        for (SearchResults.Match match : searchResults.onPage(page)) {
+            List<RectF> target = match == searchResults.current() ? current : others;
+            for (RectF rect : match.bounds) {
+                target.add(new RectF(rect.left / match.pageWidth, rect.top / match.pageHeight,
+                        rect.right / match.pageWidth, rect.bottom / match.pageHeight));
+            }
+        }
+        view.setHighlights(others, current);
+    }
+
+    private void saveReadingPosition() {
+        if (pageCount == 0) {
+            return;
+        }
+        int page = ((LinearLayoutManager) recyclerView.getLayoutManager())
+                .findFirstVisibleItemPosition();
+        // Not laid out yet: keep what is already saved.
+        if (page != RecyclerView.NO_POSITION) {
+            positionStore.save(currentFileName, page);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        saveReadingPosition();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        closeSearch();
+        super.onStop();
     }
 
     private void setupActionBar() {
@@ -224,6 +404,11 @@ public class PdfViewerActivity extends AppCompatActivity {
                     return;
                 }
                 Log.i(TAG, "PDF opened successfully. Pages: " + openedPageCount);
+                // Save the outgoing document's page before it is replaced
+                saveReadingPosition();
+                closeSearch();
+                currentUri = uri;
+                currentFileName = ReadingPositionStore.fileNameFor(getContentResolver(), uri);
                 documentGeneration++;
                 pageCount = openedPageCount;
                 clearBitmapCache();
@@ -253,6 +438,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         if (zoomControlsContainer != null) {
             zoomControlsContainer.setVisibility(View.VISIBLE);
         }
+        searchButton.setVisibility(PdfSearcher.isSupported() ? View.VISIBLE : View.GONE);
     }
 
     private void setupRecyclerView() {
@@ -261,7 +447,16 @@ public class PdfViewerActivity extends AppCompatActivity {
 
             adapter = new PdfPageAdapter(zoomCoordinator);
             recyclerView.setAdapter(adapter);
-            recyclerView.scrollToPosition(0);
+            int resumePage = Math.min(positionStore.load(currentFileName), pageCount - 1);
+            ((LinearLayoutManager) recyclerView.getLayoutManager())
+                    .scrollToPositionWithOffset(Math.max(0, resumePage), 0);
+            // Some pages need so much memory that Android kills the app. Forget the position until
+            // the app has survived showing it, so that the document cannot get stuck on one.
+            recyclerView.removeCallbacks(confirmResumePosition);
+            if (resumePage > 0) {
+                positionStore.save(currentFileName, 0);
+                recyclerView.postDelayed(confirmResumePosition, RESUME_CONFIRM_DELAY_MS);
+            }
             zoomCoordinator.propagateScale(null, 1f, Float.NaN, Float.NaN);
 
             recyclerView.clearOnScrollListeners();
@@ -271,6 +466,14 @@ public class PdfViewerActivity extends AppCompatActivity {
                 public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
                     super.onScrolled(recyclerView, dx, dy);
                     cleanupDistantPages();
+                }
+
+                @Override
+                public void onScrollStateChanged(RecyclerView recyclerView, int newState) {
+                    // A killed app never gets onPause, so also save whenever scrolling stops
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        saveReadingPosition();
+                    }
                 }
             });
 
@@ -283,6 +486,7 @@ public class PdfViewerActivity extends AppCompatActivity {
     }
 
     private void showError(String errorMessage) {
+        closeSearch();
         selectFileButton.setVisibility(View.GONE);
         recyclerView.setVisibility(View.GONE);
         errorText.setVisibility(View.VISIBLE);
@@ -350,6 +554,7 @@ public class PdfViewerActivity extends AppCompatActivity {
             Bitmap cached = bitmapCache.get(position);
             if (cached != null) {
                 holder.imageView.setImageBitmap(cached);
+                applyHighlights(holder.imageView, position);
                 return;
             }
 
@@ -377,8 +582,16 @@ public class PdfViewerActivity extends AppCompatActivity {
                 // The message is drawn into the bitmap, which screen readers cannot see
                 holder.imageView.setContentDescription(
                         bitmap != null ? null : getString(R.string.page_unavailable));
+                applyHighlights(holder.imageView, position);
             }
             logMemoryInfo("After rendering page " + position);
+        }
+
+        @Override
+        public void onViewAttachedToWindow(PageViewHolder holder) {
+            super.onViewAttachedToWindow(holder);
+            // A cached view can be reattached without rebinding, after the matches changed
+            applyHighlights(holder.imageView, holder.getBindingAdapterPosition());
         }
 
         @Override
@@ -388,6 +601,7 @@ public class PdfViewerActivity extends AppCompatActivity {
             // Clear the image to free memory when view is recycled
             holder.imageView.setImageDrawable(null);
             holder.imageView.setContentDescription(null);
+            holder.imageView.setHighlights(new ArrayList<>(), new ArrayList<>());
             Log.d(TAG, "ViewHolder recycled");
         }
 
@@ -502,6 +716,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         if (documentZoomController != null) {
             documentZoomController.detach();
         }
+        searcher.shutdown();
         clearBitmapCache();
 
         renderClient.close();

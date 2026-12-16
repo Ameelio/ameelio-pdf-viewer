@@ -6,11 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Single-activity Android app (Java, package `org.ameelio.pdfviewer`) that renders PDFs with Android's native `PdfRenderer` API.
 
-**Security Design**: Built for high-security environments (such as correctional facilities) where user input poses risks. There are no text input fields, no keyboard interactions, no network permission, and no persistence of state or history. This constraint drives most design decisions — do not weaken it:
+**Security Design**: Built for high-security environments (such as correctional facilities) where user input poses risks. The only text input is the in-document search field, there is no network permission, and the only persisted data is the last page read per file name. This constraint drives most design decisions — do not weaken it further:
 
 - Only permission is `READ_EXTERNAL_STORAGE`; never add network or other permissions.
 - `onSaveInstanceState`/`onRestoreInstanceState` in `PdfViewerActivity` intentionally drop all state (empty Bundle). This is a security requirement, not a bug.
+- `ReadingPositionStore` is the only persistence: file name -> page index, capped at 100. Never add paths, URIs, timestamps or anything about searches.
+- Search queries are never stored or logged (log exception class names only). `SearchQueryField` disables keyboard learning, suggestions, copy/paste and selection menus; `closeSearch()` wipes the query and results (on close, `onStop` and document change).
 - `android:allowBackup="false"` in the manifest.
+- The keyboard is a separate app, so no-learning is a request it may ignore.
 - The file picker uses `ACTION_OPEN_DOCUMENT` with `EXTRA_LOCAL_ONLY` and saves no recents/history.
 - Security regressions are guarded by `SecurityTest`; extend it when touching persistence, permissions, or intent handling.
 
@@ -23,10 +26,10 @@ Single-activity Android app (Java, package `org.ameelio.pdfviewer`) that renders
 ## Build Commands
 
 - **Container build (recommended)**: `./scripts/build.sh` — builds via Podman and outputs `ameelio-pdf-viewer.apk` (release) and `ameelio-pdf-viewer-debug.apk` (debug) at the repo root.
-- **Direct Gradle build**: `./gradlew assembleDebug assembleRelease` (requires local Android SDK 34).
+- **Direct Gradle build**: `./gradlew assembleDebug assembleRelease` (requires local Android SDK 35).
 - **Clean**: `./gradlew clean`
 
-The Dockerfile provides the build environment (Eclipse Temurin JDK 17 + Android SDK 34, checksum-verified CLI tools); its default command runs `assembleDebug assembleRelease`.
+The Dockerfile provides the build environment (Eclipse Temurin JDK 17 + Android SDK 34 and 35, checksum-verified CLI tools); its default command runs `assembleDebug assembleRelease`.
 
 ## Testing Commands
 
@@ -69,9 +72,16 @@ Pages render lazily through a RecyclerView: the inner `PdfPageAdapter` asks `Pag
 
 The activity's zoom in/out/reset buttons drive the same coordinator (`applyZoomDelta`) in 0.25 steps. `recyclerView.setMotionEventSplittingEnabled(false)` keeps pinch gestures that span two pages working. Design history and rationale: `docs/ZOOM_NOTES.md`.
 
+### Resume and search
+
+- **Resume** — `PdfViewerActivity` saves the first visible page when scrolling stops (a killed app never gets `onPause`), in `onPause` and before switching documents; `setupRecyclerView` restores it. A restored position is reset until it has stayed up for 5s, so a page that gets the app killed cannot trap the document.
+- **`PdfSearcher`** — searches on a background thread with its own descriptor and `PdfRendererPreV`, reopened every 10 pages to bound native memory, gated on SDK extension S >= 13 (check it inline next to the API calls so lint can verify them). A generation counter drops stale work.
+- **`SearchResults`** — in-memory matches and selection (plain Java, unit tested).
+- **Highlights** — `ZoomableImageView.onDraw` draws them over the page bitmap, so they zoom with it. Jumping to a match resets zoom if zoomed in.
+
 ## Build Configuration
 
-- Target/compile SDK 34, min SDK 34, Java 17 compatibility, AGP 9.5.1 (Kotlin DSL build files).
+- Compile SDK 35 (for `PdfRendererPreV`), target and min SDK 34, Java 17 compatibility, AGP 9.5.1 (Kotlin DSL build files).
 - Dependencies: AndroidX AppCompat, ConstraintLayout, RecyclerView — nothing else at runtime.
 - Debug builds append `.debug` to the application id, so debug and release can be installed side by side (the reinstall scripts uninstall both).
 - Release builds are signed with the debug key (`signingConfig signingConfigs.debug`) — suitable for sideloading, not store distribution.

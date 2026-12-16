@@ -10,7 +10,7 @@ A simple, secure PDF viewer for Android designed specifically for environments w
 
 This PDF viewer is designed with security and simplicity in mind:
 
-- **No user input**: The app does not accept any user input, keyboard interactions, or text entry
+- **Minimal user input**: The only text entry is the in-document search field
 - **Read-only PDF display**: Opens and displays PDF files without any editing capabilities
 - **Secure by design**: Minimal attack surface for high-security environments
 - **Simple interface**: Clean, straightforward PDF viewing with automatic page scaling
@@ -19,9 +19,11 @@ This PDF viewer is designed with security and simplicity in mind:
 
 - **File picker interface**: Launch the app directly to browse and select PDF files from local storage
 - **Intent-based opening**: Opens PDF files from file managers, email attachments, and other apps
-- **Secure file browsing**: Uses Android's document picker with no file access history or persistence
+- **Secure file browsing**: Uses Android's document picker, with no recent-files list
 - **Scrollable display**: Shows all pages in a scrollable view
 - **Auto-scaling**: Automatically scales pages to fit screen width
+- **Resume**: Reopens a document at the last page read, matched by file name
+- **Search**: Finds text in the open document and highlights matches, keeping no search history (needs Android SDK extension S 13 or later; the search button is hidden otherwise)
 - **Native rendering**: Uses Android's built-in PdfRenderer API for reliable PDF display
 - **No network access**: Completely offline with no network permissions or external dependencies
 
@@ -30,7 +32,7 @@ This PDF viewer is designed with security and simplicity in mind:
 ### Prerequisites
 
 - [Podman](https://podman.io/) (for containerized builds)
-- OR Android SDK with API level 34 (for direct builds)
+- OR Android SDK with API level 35 (for direct builds)
 
 ### Container Build (Recommended)
 
@@ -124,14 +126,17 @@ The test suite includes:
 
 This app is designed for high-security environments:
 
-- **No user input persistence**: File selections and app state are never saved or cached
-- **No history tracking**: No record of previously opened files or user interactions
-- **No text input fields**: No keyboard interactions or text entry capabilities
+- **Reading positions are the only stored data**: file name and last page for up to 100 documents, in private app storage. No paths, URIs, timestamps or queries. On a shared device, the next user of a document starts where the previous one stopped
+- **No search history**: queries and results are held in memory and discarded when the search bar closes, the app leaves the screen or another document opens
+- **One text field**: search only. It asks the keyboard not to learn or suggest, and has no copy, paste or selection menus
+- **The keyboard is a separate app**: the viewer cannot enforce what it remembers, and its own features (for example clipboard or settings buttons) stay available. Restrict these in the device's keyboard configuration
 - **No network access**: No internet permissions or external network dependencies
 - **No backups**: Android backup functionality is disabled to prevent data persistence
 - **Minimal permissions**: Only file reading access, no other system permissions
 - **Read-only display**: PDF files are displayed without any editing capabilities
 - **Secure file picker**: Uses Android's document picker with no access to file system history
+
+Search does not find text in scanned, image-only pages.
 
 ## License
 

@@ -15,6 +15,7 @@
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/pdfRecyclerView"
+        android:layout_below="@+id/searchBar"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:visibility="gone"
@@ -26,7 +27,7 @@
         android:id="@+id/zoomControlsContainer"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_alignParentTop="true"
+        android:layout_below="@+id/searchBar"
         android:layout_alignParentEnd="true"
         android:layout_margin="16dp"
         android:orientation="vertical"
@@ -62,7 +63,20 @@
             android:padding="8dp"
             android:src="@drawable/ic_zoom_reset" />
 
+        <ImageButton
+            android:id="@+id/searchButton"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="@string/search"
+            android:padding="8dp"
+            android:src="@drawable/ic_search"
+            android:visibility="gone" />
+
     </LinearLayout>
+
+    <include layout="@layout/view_search_bar" />
 
     <TextView
         android:id="@+id/errorText"

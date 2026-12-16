@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- Reopen a document at the last page read, matched by file name. The app now stores file names and page numbers (up to 100).
+- Search the open document, with highlighted matches and no search history. Requires Android SDK extension S 13 or later.
+
+### Changed
+- `compileSdk` 34 -> 35 (`minSdk` and `targetSdk` stay 34).
+
 ### Security
 - Security (build tooling only, nothing ships in the APK): force the patched dependency versions
   from `settings.gradle.kts` so they also apply to the dependency graph submitted to GitHub, and

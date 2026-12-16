@@ -1,6 +1,10 @@
 package org.ameelio.pdfviewer;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -8,6 +12,8 @@ import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewParent;
 import androidx.appcompat.widget.AppCompatImageView;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -37,6 +43,15 @@ public class ZoomableImageView extends AppCompatImageView implements
     private float lastTouchRawY;
     private boolean multiTouchActive = false;
 
+    private static final int HIGHLIGHT_COLOR = 0x66FFEB3B;
+    private static final int CURRENT_HIGHLIGHT_COLOR = 0x80FF9800;
+
+    private final Paint highlightPaint = new Paint();
+    private final RectF tmpHighlight = new RectF();
+    // Fractions of the page size (0..1), so they are independent of the rendered bitmap size.
+    private final List<RectF> highlights = new ArrayList<>();
+    private final List<RectF> currentHighlights = new ArrayList<>();
+
     public ZoomableImageView(Context context) {
         super(context);
         init();
@@ -57,6 +72,38 @@ public class ZoomableImageView extends AppCompatImageView implements
         setScaleType(ScaleType.FIT_CENTER);
         scaleDetector = new ScaleGestureDetector(getContext(), this);
         setOnTouchListener(this);
+    }
+
+    void setHighlights(List<RectF> others, List<RectF> current) {
+        highlights.clear();
+        highlights.addAll(others);
+        currentHighlights.clear();
+        currentHighlights.addAll(current);
+        invalidate();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        drawHighlights(canvas, highlights, HIGHLIGHT_COLOR);
+        drawHighlights(canvas, currentHighlights, CURRENT_HIGHLIGHT_COLOR);
+    }
+
+    private void drawHighlights(Canvas canvas, List<RectF> rects, int color) {
+        Drawable drawable = getDrawable();
+        if (drawable == null) {
+            return;
+        }
+        highlightPaint.setColor(color);
+        float width = drawable.getIntrinsicWidth();
+        float height = drawable.getIntrinsicHeight();
+        for (RectF rect : rects) {
+            tmpHighlight.set(rect.left * width, rect.top * height,
+                    rect.right * width, rect.bottom * height);
+            getImageMatrix().mapRect(tmpHighlight);
+            tmpHighlight.offset(getPaddingLeft(), getPaddingTop());
+            canvas.drawRect(tmpHighlight, highlightPaint);
+        }
     }
 
     public void setZoomCoordinator(ZoomCoordinator coordinator) {
