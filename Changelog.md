@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A page too heavy for the device (for example a very detailed vector map) no longer gets the app
+  killed: PDFs are now processed in a separate, sandboxed process with a memory limit, and such a
+  page shows "This page cannot be displayed".
+- Rendering no longer blocks the screen while a page is being drawn.
+
 - Lint `AppLinkUrlError`: add `android:host="*"` to the `file://` PDF intent filter.
 
 ## [1.1.2] - 2026-11-16

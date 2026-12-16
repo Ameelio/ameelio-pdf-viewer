@@ -50,13 +50,15 @@ These require `adb` and a connected device or emulator:
 
 ## Architecture
 
-All logic lives in `app/src/main/java/org/ameelio/pdfviewer/` — five classes total.
+All logic lives in `app/src/main/java/org/ameelio/pdfviewer/` — with one AIDL interface in `app/src/main/aidl/`.
 
 ### Rendering pipeline (`PdfViewerActivity`)
 
 Single activity with `launchMode="singleTask"`. PDFs arrive either through `ACTION_VIEW` intents (registered for `application/pdf` MIME type and `file`/`content` URIs) or the built-in file picker; `onNewIntent` handles opening a new PDF while one is already loaded (the old renderer and file descriptor are swapped out via `replaceRenderer`).
 
-Pages render lazily through a RecyclerView: the inner `PdfPageAdapter` renders each page to a bitmap on bind, scaled to screen width and capped at `MAX_RENDER_DIMENSION` (2048px) to prevent OOM. Bitmaps are kept in a small cache (`MAX_CACHED_PAGES` = 3) with scroll-driven eviction (`cleanupDistantPages` keeps ±2 pages around the viewport). Evicted bitmaps are deliberately **not** `recycle()`d — they may still be on screen; GC reclaims them.
+Pages render lazily through a RecyclerView: the inner `PdfPageAdapter` asks `PageRenderClient` for each page on bind and shows a blank page until the bitmap arrives, scaled to screen width and capped at `MAX_RENDER_DIMENSION` (2048px). Bitmaps are kept in a small cache (`MAX_CACHED_PAGES` = 3) with scroll-driven eviction (`cleanupDistantPages` keeps ±2 pages around the viewport). Evicted bitmaps are deliberately **not** `recycle()`d — they may still be on screen; GC reclaims them.
+
+`PdfRenderer` runs only in `PageRenderService` (isolated `:renderer` process, not exported), because some vector-heavy pages need gigabytes whatever the output size. Each client binds its own service instance (`bindIsolatedService`), so one cannot replace another's document; `close()` unbinds at once rather than waiting for a render in progress. The service ends its own process above a memory limit (half of free memory, at least 384 MB but never more than is free); the client rebinds, retries the page once, then shows "This page cannot be displayed". Never parse a PDF in the app process. The client only opens the file descriptor on the main thread, so unreadable files still fail immediately.
 
 ### Zoom system (four collaborating classes)
 
