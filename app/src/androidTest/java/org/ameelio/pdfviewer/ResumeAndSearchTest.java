@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.Paint;
 import android.graphics.pdf.PdfDocument;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.os.StrictMode;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -57,14 +58,15 @@ public class ResumeAndSearchTest {
     }
 
     @Test
-    public void reopensAtTheSavedPage() {
+    public void reopensAtTheSavedPage() throws InterruptedException {
         new ReadingPositionStore(context).save("resume-and-search.pdf", 2);
         Intent intent = new Intent(context, PdfViewerActivity.class)
                 .setAction(Intent.ACTION_VIEW)
                 .setData(uri);
 
         try (ActivityScenario<PdfViewerActivity> scenario = ActivityScenario.launch(intent)) {
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            // The document opens in the background
+            Thread.sleep(3000);
             scenario.onActivity(activity -> {
                 RecyclerView pages = activity.findViewById(R.id.pdfRecyclerView);
                 assertEquals(2, ((LinearLayoutManager) pages.getLayoutManager())
@@ -74,21 +76,32 @@ public class ResumeAndSearchTest {
     }
 
     @Test
-    public void findsTextOnTheRightPage() throws InterruptedException {
+    public void findsTextOnTheRightPage() throws Exception {
         assumeTrue("Search needs SDK extension S 13", PdfSearcher.isSupported());
         List<SearchResults.Match> found = new ArrayList<>();
         CountDownLatch finished = new CountDownLatch(1);
-        PdfSearcher searcher = new PdfSearcher();
+        PageRenderClient client = new PageRenderClient(context);
+        client.open(ParcelFileDescriptor.open(
+                new File(uri.getPath()), ParcelFileDescriptor.MODE_READ_ONLY),
+                new PageRenderClient.OpenCallback() {
+                    @Override
+                    public void onOpened(int pageCount) {
+                        client.search("needle", (matches, done, skippedPages) -> {
+                            found.addAll(matches);
+                            if (done) {
+                                finished.countDown();
+                            }
+                        });
+                    }
 
-        searcher.search(context.getContentResolver(), uri, "needle", (matches, done, failed) -> {
-            found.addAll(matches);
-            if (done) {
-                finished.countDown();
-            }
-        });
+                    @Override
+                    public void onError(Exception error) {
+                        throw new AssertionError(error);
+                    }
+                });
 
-        assertTrue(finished.await(10, TimeUnit.SECONDS));
-        searcher.shutdown();
+        assertTrue(finished.await(20, TimeUnit.SECONDS));
+        client.close();
         assertEquals(1, found.size());
         assertEquals(3, found.get(0).page);
     }

@@ -69,22 +69,18 @@ public class PdfViewerActivity extends AppCompatActivity {
     private static final float MIN_SCALE = ZoomCoordinator.MIN_SCALE;
     private static final float MAX_SCALE = ZoomCoordinator.MAX_SCALE;
     private static final float ZOOM_STEP = 0.25f;
-    // How long a resumed page must stay up before it is trusted again
-    private static final long RESUME_CONFIRM_DELAY_MS = 5000;
-    private final Runnable confirmResumePosition = this::saveReadingPosition;
     private View zoomControlsContainer;
 
     // Resume and search
     private ReadingPositionStore positionStore;
     private String currentFileName;
-    private Uri currentUri;
-    private final PdfSearcher searcher = new PdfSearcher();
     private final SearchResults searchResults = new SearchResults();
     private ImageButton searchButton;
     private View searchBar;
     private SearchQueryField searchField;
     private TextView searchStatus;
     private String submittedQuery = "";
+    private int skippedSearchPages;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -197,8 +193,9 @@ public class PdfViewerActivity extends AppCompatActivity {
 
     /** Hides the search bar and forgets the query and its matches. */
     private void closeSearch() {
-        searcher.cancel();
+        renderClient.cancelSearch();
         searchResults.clear();
+        skippedSearchPages = 0;
         submittedQuery = "";
         searchField.setText("");
         searchStatus.setText("");
@@ -220,19 +217,22 @@ public class PdfViewerActivity extends AppCompatActivity {
             showMatch(searchResults.next());
             return;
         }
-        searcher.cancel();
+        renderClient.cancelSearch();
         searchResults.clear();
+        skippedSearchPages = 0;
         submittedQuery = query;
         refreshHighlights();
-        if (query.isEmpty() || currentUri == null) {
+        if (query.isEmpty() || pageCount == 0) {
             searchStatus.setText("");
             return;
         }
         searchStatus.setText(R.string.search_searching);
-        searcher.search(getContentResolver(), currentUri, query, this::onSearchMatches);
+        renderClient.search(query, this::onSearchMatches);
     }
 
-    private void onSearchMatches(List<SearchResults.Match> matches, boolean finished, boolean failed) {
+    private void onSearchMatches(List<SearchResults.Match> matches, boolean finished,
+            int skippedPages) {
+        skippedSearchPages = skippedPages;
         boolean hadMatches = searchResults.size() > 0;
         searchResults.addAll(matches);
         if (!hadMatches && searchResults.size() > 0) {
@@ -240,18 +240,26 @@ public class PdfViewerActivity extends AppCompatActivity {
         } else {
             refreshHighlights();
         }
-        if (failed) {
-            searchStatus.setText(R.string.search_failed);
-        } else if (searchResults.size() > 0) {
+        if (searchResults.size() > 0) {
             updateSearchPosition();
         } else if (finished) {
-            searchStatus.setText(R.string.search_no_matches);
+            String status = getString(R.string.search_no_matches);
+            if (skippedPages > 0) {
+                status += " · " + getResources().getQuantityString(
+                        R.plurals.search_skipped_pages, skippedPages, skippedPages);
+            }
+            searchStatus.setText(status);
         }
     }
 
     private void updateSearchPosition() {
-        searchStatus.setText(getString(R.string.search_position,
-                searchResults.currentNumber(), searchResults.size()));
+        String position = getString(R.string.search_position,
+                searchResults.currentNumber(), searchResults.size());
+        if (skippedSearchPages > 0) {
+            position += " · " + getResources().getQuantityString(
+                    R.plurals.search_skipped_pages, skippedSearchPages, skippedSearchPages);
+        }
+        searchStatus.setText(position);
     }
 
     private void showMatch(SearchResults.Match match) {
@@ -407,7 +415,6 @@ public class PdfViewerActivity extends AppCompatActivity {
                 // Save the outgoing document's page before it is replaced
                 saveReadingPosition();
                 closeSearch();
-                currentUri = uri;
                 currentFileName = ReadingPositionStore.fileNameFor(getContentResolver(), uri);
                 documentGeneration++;
                 pageCount = openedPageCount;
@@ -450,13 +457,6 @@ public class PdfViewerActivity extends AppCompatActivity {
             int resumePage = Math.min(positionStore.load(currentFileName), pageCount - 1);
             ((LinearLayoutManager) recyclerView.getLayoutManager())
                     .scrollToPositionWithOffset(Math.max(0, resumePage), 0);
-            // Some pages need so much memory that Android kills the app. Forget the position until
-            // the app has survived showing it, so that the document cannot get stuck on one.
-            recyclerView.removeCallbacks(confirmResumePosition);
-            if (resumePage > 0) {
-                positionStore.save(currentFileName, 0);
-                recyclerView.postDelayed(confirmResumePosition, RESUME_CONFIRM_DELAY_MS);
-            }
             zoomCoordinator.propagateScale(null, 1f, Float.NaN, Float.NaN);
 
             recyclerView.clearOnScrollListeners();
@@ -716,7 +716,6 @@ public class PdfViewerActivity extends AppCompatActivity {
         if (documentZoomController != null) {
             documentZoomController.detach();
         }
-        searcher.shutdown();
         clearBitmapCache();
 
         renderClient.close();

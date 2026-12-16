@@ -1,119 +1,98 @@
 package org.ameelio.pdfviewer;
 
-import android.content.ContentResolver;
+import android.graphics.RectF;
 import android.graphics.pdf.PdfRendererPreV;
 import android.graphics.pdf.models.PageMatchBounds;
-import android.net.Uri;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.ext.SdkExtensions;
 import android.util.Log;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Searches a document's text on a background thread. Each search opens its own descriptor and
- * renderer, so it never touches the one that draws the pages. The query is never logged or stored.
+ * Finds text one page at a time. Runs inside {@link PageRenderService}, never in the app process.
+ * The query is not logged or stored.
  */
 class PdfSearcher {
 
     private static final String TAG = "PdfSearcher";
     private static final int MIN_EXTENSION_VERSION = 13;
-    // The native renderer's memory grows with every page read until it is closed, which gets the
-    // app killed on large, image-heavy books. Reopening it regularly keeps that bounded.
+    // The native renderer's memory grows with every page read until it is closed
     private static final int PAGES_PER_RENDERER = 10;
+    private static final String KEY_WIDTH = "width";
+    private static final String KEY_HEIGHT = "height";
+    private static final String KEY_COUNT = "count";
 
-    interface Listener {
-        /** Called on the main thread. {@code finished} is true on the last call of a search. */
-        void onMatches(List<SearchResults.Match> matches, boolean finished, boolean failed);
-    }
-
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    // Bumped on every new search and cancel; work from an older generation is dropped.
-    private final AtomicInteger generation = new AtomicInteger();
+    private ParcelFileDescriptor document;
+    private PdfRendererPreV renderer;
+    private int pagesRead;
 
     static boolean isSupported() {
         return SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= MIN_EXTENSION_VERSION;
     }
 
-    void search(ContentResolver resolver, Uri uri, String query, Listener listener) {
-        int searchGeneration = generation.incrementAndGet();
-        if (!isSupported()) {
-            return;
-        }
-        executor.execute(() -> run(resolver, uri, query, listener, searchGeneration));
+    /** Replaces the document, taking ownership of the descriptor. */
+    void setDocument(ParcelFileDescriptor newDocument) {
+        close();
+        document = newDocument;
     }
 
-    void cancel() {
-        generation.incrementAndGet();
-    }
-
-    void shutdown() {
-        cancel();
-        executor.shutdown();
-    }
-
-    private void run(ContentResolver resolver, Uri uri, String query, Listener listener,
-            int searchGeneration) {
+    Bundle search(int index, String query) throws IOException {
+        Bundle result = new Bundle();
         // Checked inline (not via isSupported) so that lint can verify the API calls below.
-        if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) < MIN_EXTENSION_VERSION
-                || searchGeneration != generation.get()) {
-            return;
+        if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) < MIN_EXTENSION_VERSION) {
+            return result;
         }
-        boolean failed = false;
-        try {
-            int page = 0;
-            int pageCount;
-            do {
-                try (ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, "r");
-                        PdfRendererPreV renderer = new PdfRendererPreV(descriptor)) {
-                    pageCount = renderer.getPageCount();
-                    int end = Math.min(pageCount, page + PAGES_PER_RENDERER);
-                    for (; page < end; page++) {
-                        if (searchGeneration != generation.get()) {
-                            return;
-                        }
-                        List<SearchResults.Match> matches = searchPage(renderer, page, query);
-                        if (!matches.isEmpty()) {
-                            deliver(listener, matches, false, false, searchGeneration);
-                        }
-                    }
-                }
-            } while (page < pageCount);
-        } catch (Exception | OutOfMemoryError e) {
-            // Class name only: messages could echo the query or the file path.
-            Log.e(TAG, "Search failed: " + e.getClass().getSimpleName());
-            failed = true;
+        if (renderer != null && pagesRead >= PAGES_PER_RENDERER) {
+            renderer.close();
+            renderer = null;
         }
-        deliver(listener, new ArrayList<>(), true, failed, searchGeneration);
+        if (renderer == null) {
+            // The renderer closes the descriptor it is given, so keep the original
+            renderer = new PdfRendererPreV(document.dup());
+            pagesRead = 0;
+        }
+        pagesRead++;
+        try (PdfRendererPreV.Page page = renderer.openPage(index)) {
+            int count = 0;
+            for (PageMatchBounds match : page.searchText(query)) {
+                result.putParcelableArrayList(
+                        String.valueOf(count++), new ArrayList<>(match.getBounds()));
+            }
+            result.putInt(KEY_COUNT, count);
+            result.putInt(KEY_WIDTH, page.getWidth());
+            result.putInt(KEY_HEIGHT, page.getHeight());
+        }
+        return result;
     }
 
-    private List<SearchResults.Match> searchPage(PdfRendererPreV renderer, int index, String query) {
+    /** Reads what {@link #search} returned on the other side of the process boundary. */
+    static List<SearchResults.Match> matches(int index, Bundle result) {
         List<SearchResults.Match> matches = new ArrayList<>();
-        if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) < MIN_EXTENSION_VERSION) {
-            return matches;
-        }
-        try (PdfRendererPreV.Page page = renderer.openPage(index)) {
-            for (PageMatchBounds match : page.searchText(query)) {
-                matches.add(new SearchResults.Match(
-                        index, page.getWidth(), page.getHeight(), match.getBounds()));
-            }
+        for (int i = 0; i < result.getInt(KEY_COUNT); i++) {
+            List<RectF> bounds = result.getParcelableArrayList(String.valueOf(i), RectF.class);
+            matches.add(new SearchResults.Match(
+                    index, result.getInt(KEY_WIDTH), result.getInt(KEY_HEIGHT), bounds));
         }
         return matches;
     }
 
-    private void deliver(Listener listener, List<SearchResults.Match> matches, boolean finished,
-            boolean failed, int searchGeneration) {
-        mainHandler.post(() -> {
-            if (searchGeneration == generation.get()) {
-                listener.onMatches(matches, finished, failed);
+    void close() {
+        if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= MIN_EXTENSION_VERSION
+                && renderer != null) {
+            renderer.close();
+            renderer = null;
+        }
+        if (document != null) {
+            try {
+                document.close();
+            } catch (IOException e) {
+                Log.w(TAG, "Error closing document: " + e.getClass().getSimpleName());
             }
-        });
+            document = null;
+        }
     }
 }

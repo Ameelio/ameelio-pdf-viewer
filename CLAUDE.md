@@ -74,8 +74,8 @@ The activity's zoom in/out/reset buttons drive the same coordinator (`applyZoomD
 
 ### Resume and search
 
-- **Resume** — `PdfViewerActivity` saves the first visible page when scrolling stops (a killed app never gets `onPause`), in `onPause` and before switching documents; `setupRecyclerView` restores it. A restored position is reset until it has stayed up for 5s, so a page that gets the app killed cannot trap the document.
-- **`PdfSearcher`** — searches on a background thread with its own descriptor and `PdfRendererPreV`, reopened every 10 pages to bound native memory, gated on SDK extension S >= 13 (check it inline next to the API calls so lint can verify them). A generation counter drops stale work.
+- **Resume** — `PdfViewerActivity` saves the first visible page when scrolling stops (a killed app never gets `onPause`), in `onPause` and before switching documents; `setupRecyclerView` restores it.
+- **Search** — `PageRenderClient.search` asks the renderer service for one page at a time, taking turns with rendering; a generation counter drops stale work and pages too heavy to read are counted as not searched. In the service, `PdfSearcher` uses `PdfRendererPreV` (reopened every 10 pages), gated on SDK extension S >= 13 (check it inline next to the API calls so lint can verify them).
 - **`SearchResults`** — in-memory matches and selection (plain Java, unit tested).
 - **Highlights** — `ZoomableImageView.onDraw` draws them over the page bitmap, so they zoom with it. Jumping to a match resets zoom if zoomed in.
 
