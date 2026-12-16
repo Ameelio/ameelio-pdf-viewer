@@ -63,13 +63,20 @@ public class PageRenderService extends Service {
         try {
             renderer = new PdfRenderer(document);
         } catch (IOException e) {
+            closeQuietly(document);
             // Binder can only carry a few exception types back to the client
             throw new IllegalStateException(e.getMessage());
+        } catch (RuntimeException e) {
+            // For example SecurityException for a password-protected file
+            closeQuietly(document);
+            throw e;
         }
         return renderer.getPageCount();
     }
 
     private synchronized Bitmap render(int index, int targetWidth, int maxDimension) {
+        // Checked here too, so an exceeded limit cannot lose the race with a quick page
+        enforceMemoryLimit();
         try (PdfRenderer.Page page = renderer.openPage(index)) {
             float scale = Math.min((float) targetWidth / page.getWidth(), Math.min(
                     (float) maxDimension / page.getWidth(),
@@ -90,12 +97,24 @@ public class PageRenderService extends Service {
         }
     }
 
+    private void closeQuietly(ParcelFileDescriptor document) {
+        try {
+            document.close();
+        } catch (IOException e) {
+            Log.w(TAG, "Error closing document: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void enforceMemoryLimit() {
+        if (usedMemoryBytes() > memoryLimitBytes) {
+            Log.w(TAG, "Memory limit reached, ending the renderer process");
+            Process.killProcess(Process.myPid());
+        }
+    }
+
     private void watchMemory() {
         while (!Thread.currentThread().isInterrupted()) {
-            if (usedMemoryBytes() > memoryLimitBytes) {
-                Log.w(TAG, "Memory limit reached, ending the renderer process");
-                Process.killProcess(Process.myPid());
-            }
+            enforceMemoryLimit();
             try {
                 Thread.sleep(CHECK_INTERVAL_MS);
             } catch (InterruptedException e) {

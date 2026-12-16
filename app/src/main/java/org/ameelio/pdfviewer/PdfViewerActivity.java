@@ -46,6 +46,8 @@ public class PdfViewerActivity extends AppCompatActivity {
     private int pageCount;
     // Bumped for every opened document, so that late results from an older one are dropped
     private int documentGeneration;
+    // Bumped by every open request, so that a slower, older one cannot override a newer one
+    private int openRequest;
     private float pageAspectRatio = 1.29f;
     private Bitmap loadingPage;
     private ActivityResultLauncher<Intent> filePickerLauncher;
@@ -193,6 +195,7 @@ public class PdfViewerActivity extends AppCompatActivity {
 
     private void openPdf(Uri uri) {
         Log.i(TAG, "Attempting to open PDF: " + uri);
+        int request = ++openRequest;
 
         ParcelFileDescriptor descriptor;
         try {
@@ -217,7 +220,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         renderClient.open(descriptor, new PageRenderClient.OpenCallback() {
             @Override
             public void onOpened(int openedPageCount) {
-                if (isDestroyed()) {
+                if (isDestroyed() || request != openRequest) {
                     return;
                 }
                 Log.i(TAG, "PDF opened successfully. Pages: " + openedPageCount);
@@ -230,7 +233,7 @@ public class PdfViewerActivity extends AppCompatActivity {
 
             @Override
             public void onError(Exception error) {
-                if (!isDestroyed()) {
+                if (!isDestroyed() && request == openRequest) {
                     showOpenError("Error reading PDF file: " + error.getMessage(), error);
                 }
             }
@@ -342,6 +345,7 @@ public class PdfViewerActivity extends AppCompatActivity {
         public void onBindViewHolder(PageViewHolder holder, int position) {
             Log.d(TAG, "Binding page " + position);
             holder.wantedPage.set(position);
+            holder.imageView.setContentDescription(null);
 
             Bitmap cached = bitmapCache.get(position);
             if (cached != null) {
@@ -370,6 +374,9 @@ public class PdfViewerActivity extends AppCompatActivity {
             }
             if (holder.wantedPage.get() == position) {
                 holder.imageView.setImageBitmap(bitmap != null ? bitmap : unavailablePage());
+                // The message is drawn into the bitmap, which screen readers cannot see
+                holder.imageView.setContentDescription(
+                        bitmap != null ? null : getString(R.string.page_unavailable));
             }
             logMemoryInfo("After rendering page " + position);
         }
@@ -380,6 +387,7 @@ public class PdfViewerActivity extends AppCompatActivity {
             holder.wantedPage.set(RecyclerView.NO_POSITION);
             // Clear the image to free memory when view is recycled
             holder.imageView.setImageDrawable(null);
+            holder.imageView.setContentDescription(null);
             Log.d(TAG, "ViewHolder recycled");
         }
 

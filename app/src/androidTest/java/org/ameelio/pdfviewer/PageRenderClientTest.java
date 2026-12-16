@@ -61,8 +61,7 @@ public class PageRenderClientTest {
         CompletableFuture<Integer> opened = open(client);
         Integer pageCount = opened.handle((count, error) -> count).get(20, TimeUnit.SECONDS);
         if (pageCount != null) {
-            // Opened before the watchdog fired: the page itself must then fail
-            Thread.sleep(500);
+            // Opened before the watchdog fired: rendering checks the limit again
             CompletableFuture<Bitmap> page = new CompletableFuture<>();
             client.render(0, 300, 2048, () -> true, page::complete);
             assertNull(page.get(20, TimeUnit.SECONDS));

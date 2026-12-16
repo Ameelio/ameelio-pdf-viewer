@@ -106,7 +106,7 @@ class PageRenderClient {
             try {
                 connect();
                 if (!documentLoaded) {
-                    service.open(document.dup(), memoryLimit());
+                    service.open(document, memoryLimit());
                     documentLoaded = true;
                 }
                 return service.render(page, targetWidth, maxDimension);
