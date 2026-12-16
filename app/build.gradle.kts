@@ -3,15 +3,15 @@ plugins {
 }
 
 android {
-    compileSdk = 34
+    compileSdk = 35
     namespace = "org.ameelio.pdfviewer"
 
     defaultConfig {
         applicationId = "org.ameelio.pdfviewer"
         minSdk = 34
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.1.2"
+        versionCode = 5
+        versionName = "1.2.0"
     }
 
     buildTypes {

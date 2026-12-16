@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.graphics.Bitmap;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -13,13 +14,17 @@ import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.util.Log;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -41,6 +46,14 @@ class PageRenderClient {
         void onError(Exception error);
     }
 
+    interface SearchListener {
+        /**
+         * Called on the main thread. {@code finished} is true on the last call of a search;
+         * {@code skippedPages} counts the pages that could not be searched.
+         */
+        void onMatches(List<SearchResults.Match> matches, boolean finished, int skippedPages);
+    }
+
     private final Context context;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -55,7 +68,11 @@ class PageRenderClient {
     private IPageRenderer service;
     private ParcelFileDescriptor document;
     private boolean documentLoaded;
+    private int pageCount;
     private final Set<Integer> failedPages = new HashSet<>();
+
+    // Bumped on every new search and cancel; work from an older generation is dropped
+    private final AtomicInteger searchGeneration = new AtomicInteger();
 
     PageRenderClient(Context context) {
         this(context, 0);
@@ -69,6 +86,7 @@ class PageRenderClient {
 
     /** Takes ownership of the descriptor. The previous document stays open if this one fails. */
     void open(ParcelFileDescriptor newDocument, OpenCallback callback) {
+        cancelSearch();
         executor.execute(() -> {
             if (closed) {
                 closeQuietly(newDocument);
@@ -77,12 +95,13 @@ class PageRenderClient {
             try {
                 connect();
                 documentLoaded = false;
-                int pageCount = service.open(newDocument, memoryLimit());
+                int openedPageCount = service.open(newDocument, memoryLimit());
                 closeQuietly(document);
                 document = newDocument;
                 documentLoaded = true;
+                pageCount = openedPageCount;
                 failedPages.clear();
-                post(() -> callback.onOpened(pageCount));
+                post(() -> callback.onOpened(openedPageCount));
             } catch (Exception e) {
                 closeQuietly(newDocument);
                 if (e instanceof RemoteException) {
@@ -110,6 +129,66 @@ class PageRenderClient {
     }
 
     private Bitmap renderNow(int page, int targetWidth, int maxDimension) {
+        Bitmap bitmap = onPage(page, () -> service.render(page, targetWidth, maxDimension));
+        if (bitmap == null) {
+            failedPages.add(page);
+        }
+        return bitmap;
+    }
+
+    /**
+     * Searches page by page, taking turns with rendering so that scrolling stays responsive. Pages
+     * too heavy to read are skipped. The query is never logged or stored.
+     */
+    void search(String query, SearchListener listener) {
+        int generation = searchGeneration.incrementAndGet();
+        executor.execute(() -> searchFrom(0, 0, query, listener, generation));
+    }
+
+    void cancelSearch() {
+        searchGeneration.incrementAndGet();
+    }
+
+    private void searchFrom(int page, int skippedPages, String query, SearchListener listener,
+            int generation) {
+        if (generation != searchGeneration.get()) {
+            return;
+        }
+        if (page >= pageCount) {
+            deliver(listener, new ArrayList<>(), true, skippedPages, generation);
+            return;
+        }
+        Bundle result = failedPages.contains(page)
+                ? null : onPage(page, () -> service.search(page, query));
+        int skipped = result == null ? skippedPages + 1 : skippedPages;
+        if (result != null) {
+            List<SearchResults.Match> matches = PdfSearcher.matches(page, result);
+            if (!matches.isEmpty()) {
+                deliver(listener, matches, false, skipped, generation);
+            }
+        }
+        try {
+            executor.execute(() -> searchFrom(page + 1, skipped, query, listener, generation));
+        } catch (RejectedExecutionException e) {
+            Log.d(TAG, "Search stopped: client closed");
+        }
+    }
+
+    private void deliver(SearchListener listener, List<SearchResults.Match> matches,
+            boolean finished, int skippedPages, int generation) {
+        mainHandler.post(() -> {
+            if (generation == searchGeneration.get()) {
+                listener.onMatches(matches, finished, skippedPages);
+            }
+        });
+    }
+
+    private interface ServiceCall<T> {
+        T run() throws RemoteException;
+    }
+
+    /** Runs a call about one page, returning null if the page cannot be processed. */
+    private <T> T onPage(int page, ServiceCall<T> call) {
         // A second try in a fresh process tells a page that is too heavy by itself apart from
         // memory left over by earlier pages.
         for (int attempt = 0; attempt < ATTEMPTS_PER_PAGE && !closed; attempt++) {
@@ -119,21 +198,22 @@ class PageRenderClient {
                     service.open(document, memoryLimit());
                     documentLoaded = true;
                 }
-                return service.render(page, targetWidth, maxDimension);
+                return call.run();
             } catch (RemoteException e) {
                 Log.w(TAG, "Renderer process ended on page " + page);
                 disconnect();
             } catch (Exception e) {
-                Log.e(TAG, "Could not render page " + page + ": " + e.getClass().getSimpleName());
+                // Class name only: messages could echo a search query
+                Log.e(TAG, "Could not process page " + page + ": " + e.getClass().getSimpleName());
                 break;
             }
         }
-        failedPages.add(page);
         return null;
     }
 
     /** Drops all pending work, without waiting for a page that is still being rendered. */
     void close() {
+        cancelSearch();
         synchronized (this) {
             if (closed) {
                 return;

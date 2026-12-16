@@ -4,6 +4,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.pdf.PdfRenderer;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
@@ -25,6 +26,7 @@ public class PageRenderService extends Service {
     private PdfRenderer renderer;
     private volatile long memoryLimitBytes = Long.MAX_VALUE;
     private Thread watchdog;
+    private final PdfSearcher searcher = new PdfSearcher();
 
     private final IPageRenderer.Stub binder = new IPageRenderer.Stub() {
         @Override
@@ -35,6 +37,11 @@ public class PageRenderService extends Service {
         @Override
         public Bitmap render(int page, int targetWidth, int maxDimension) {
             return PageRenderService.this.render(page, targetWidth, maxDimension);
+        }
+
+        @Override
+        public Bundle search(int page, String query) {
+            return PageRenderService.this.search(page, query);
         }
     };
 
@@ -54,6 +61,7 @@ public class PageRenderService extends Service {
     public void onDestroy() {
         watchdog.interrupt();
         closeRenderer();
+        searcher.close();
         super.onDestroy();
     }
 
@@ -61,7 +69,10 @@ public class PageRenderService extends Service {
         memoryLimitBytes = limitBytes;
         enforceMemoryLimit();
         closeRenderer();
+        searcher.close();
         try {
+            // Its own descriptor for text search, since PdfRenderer takes over this one
+            searcher.setDocument(document.dup());
             renderer = new PdfRenderer(document);
         } catch (IOException e) {
             closeQuietly(document);
@@ -88,6 +99,15 @@ public class PageRenderService extends Service {
                     Bitmap.Config.ARGB_8888);
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
             return bitmap;
+        }
+    }
+
+    private synchronized Bundle search(int index, String query) {
+        enforceMemoryLimit();
+        try {
+            return searcher.search(index, query);
+        } catch (IOException e) {
+            throw new IllegalStateException(e.getClass().getSimpleName());
         }
     }
 

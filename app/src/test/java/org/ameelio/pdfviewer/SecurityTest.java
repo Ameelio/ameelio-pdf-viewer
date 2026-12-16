@@ -3,6 +3,8 @@ package org.ameelio.pdfviewer;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.text.InputType;
+import android.view.inputmethod.EditorInfo;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -12,6 +14,9 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 import static org.junit.Assert.*;
 
@@ -252,6 +257,57 @@ public class SecurityTest {
             String message = e.getMessage();
             assertFalse("Exception should not contain file paths", 
                        message.contains("/storage/") || message.contains("/sdcard/"));
+        }
+    }
+
+    @Test
+    public void testSearchQueryIsNeverPersisted() throws IOException {
+        String query = "zzsecretquery";
+        SearchQueryField field = activity.findViewById(R.id.searchField);
+        field.setText(query);
+        field.onEditorAction(EditorInfo.IME_ACTION_SEARCH);
+        new ReadingPositionStore(context).save("book.pdf", 3);
+
+        Bundle state = new Bundle();
+        activity.onSaveInstanceState(state);
+        assertTrue(state.isEmpty());
+
+        assertNoFileContains(context.getDataDir(), query);
+    }
+
+    @Test
+    public void testSearchFieldIsClearedWhenClosed() {
+        SearchQueryField field = activity.findViewById(R.id.searchField);
+        field.setText("zzsecretquery");
+
+        activity.findViewById(R.id.searchCloseButton).performClick();
+
+        assertEquals("", field.getText().toString());
+    }
+
+    @Test
+    public void testSearchFieldDisablesLearningSuggestionsAndMenus() {
+        SearchQueryField field = activity.findViewById(R.id.searchField);
+
+        assertTrue((field.getImeOptions() & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0);
+        assertTrue((field.getInputType() & InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0);
+        assertFalse(field.isSaveEnabled());
+        assertFalse(field.isLongClickable());
+        for (int item : new int[] {android.R.id.paste, android.R.id.copy, android.R.id.cut,
+                android.R.id.shareText, android.R.id.undo}) {
+            assertFalse(field.onTextContextMenuItem(item));
+        }
+    }
+
+    private void assertNoFileContains(File file, String text) throws IOException {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                assertNoFileContains(child, text);
+            }
+        } else if (file.isFile()) {
+            String content = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+            assertFalse("Query found in " + file.getName(), content.contains(text));
         }
     }
 }
