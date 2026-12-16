@@ -59,6 +59,7 @@ public class PageRenderService extends Service {
 
     private synchronized int open(ParcelFileDescriptor document, long limitBytes) {
         memoryLimitBytes = limitBytes;
+        enforceMemoryLimit();
         closeRenderer();
         try {
             renderer = new PdfRenderer(document);

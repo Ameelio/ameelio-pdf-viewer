@@ -15,6 +15,7 @@ import android.util.Log;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -24,7 +25,8 @@ import java.util.function.Consumer;
 
 /**
  * Talks to {@link PageRenderService} from a background thread and starts it again when it dies.
- * Callbacks arrive on the main thread.
+ * Each client gets a renderer process of its own. Callbacks arrive on the main thread, and none
+ * arrive after {@link #close}.
  */
 class PageRenderClient {
 
@@ -40,13 +42,17 @@ class PageRenderClient {
     }
 
     private final Context context;
-    private final long fixedMemoryLimit;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    // Only touched on the executor thread
-    private IPageRenderer service;
+    private volatile boolean closed;
+    // Guarded by "this", so that close() can unbind while the executor is waiting on the renderer
     private ServiceConnection connection;
+    private CompletableFuture<IPageRenderer> connecting;
+
+    // Only touched on the executor thread
+    private long fixedMemoryLimit;
+    private IPageRenderer service;
     private ParcelFileDescriptor document;
     private boolean documentLoaded;
     private final Set<Integer> failedPages = new HashSet<>();
@@ -64,6 +70,10 @@ class PageRenderClient {
     /** Takes ownership of the descriptor. The previous document stays open if this one fails. */
     void open(ParcelFileDescriptor newDocument, OpenCallback callback) {
         executor.execute(() -> {
+            if (closed) {
+                closeQuietly(newDocument);
+                return;
+            }
             try {
                 connect();
                 documentLoaded = false;
@@ -72,13 +82,13 @@ class PageRenderClient {
                 document = newDocument;
                 documentLoaded = true;
                 failedPages.clear();
-                mainHandler.post(() -> callback.onOpened(pageCount));
+                post(() -> callback.onOpened(pageCount));
             } catch (Exception e) {
                 closeQuietly(newDocument);
                 if (e instanceof RemoteException) {
                     disconnect();
                 }
-                mainHandler.post(() -> callback.onError(e));
+                post(() -> callback.onError(e));
             }
         });
     }
@@ -90,19 +100,19 @@ class PageRenderClient {
     void render(int page, int targetWidth, int maxDimension, BooleanSupplier stillWanted,
             Consumer<Bitmap> callback) {
         executor.execute(() -> {
-            if (!stillWanted.getAsBoolean()) {
+            if (closed || !stillWanted.getAsBoolean()) {
                 return;
             }
             Bitmap bitmap = failedPages.contains(page)
                     ? null : renderNow(page, targetWidth, maxDimension);
-            mainHandler.post(() -> callback.accept(bitmap));
+            post(() -> callback.accept(bitmap));
         });
     }
 
     private Bitmap renderNow(int page, int targetWidth, int maxDimension) {
         // A second try in a fresh process tells a page that is too heavy by itself apart from
         // memory left over by earlier pages.
-        for (int attempt = 0; attempt < ATTEMPTS_PER_PAGE; attempt++) {
+        for (int attempt = 0; attempt < ATTEMPTS_PER_PAGE && !closed; attempt++) {
             try {
                 connect();
                 if (!documentLoaded) {
@@ -122,13 +132,41 @@ class PageRenderClient {
         return null;
     }
 
+    /** Drops all pending work, without waiting for a page that is still being rendered. */
     void close() {
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            if (connecting != null) {
+                connecting.cancel(false);
+            }
+            // Ends the renderer process, which fails any call still waiting on it
+            unbind();
+        }
         executor.execute(() -> {
-            disconnect();
+            service = null;
             closeQuietly(document);
             document = null;
         });
         executor.shutdown();
+    }
+
+    /** For tests: starts over with a new renderer process, limited to the given memory. */
+    void restartWithMemoryLimit(long limitBytes) {
+        executor.execute(() -> {
+            fixedMemoryLimit = limitBytes;
+            disconnect();
+        });
+    }
+
+    private void post(Runnable callback) {
+        mainHandler.post(() -> {
+            if (!closed) {
+                callback.run();
+            }
+        });
     }
 
     private void connect() throws Exception {
@@ -137,42 +175,63 @@ class PageRenderClient {
         }
         disconnect();
         CompletableFuture<IPageRenderer> connected = new CompletableFuture<>();
-        connection = new ServiceConnection() {
-            @Override
-            public void onServiceConnected(ComponentName name, IBinder binder) {
-                connected.complete(IPageRenderer.Stub.asInterface(binder));
+        synchronized (this) {
+            if (closed) {
+                throw new IllegalStateException("The PDF renderer is closed");
             }
+            connecting = connected;
+            connection = new ServiceConnection() {
+                @Override
+                public void onServiceConnected(ComponentName name, IBinder binder) {
+                    connected.complete(IPageRenderer.Stub.asInterface(binder));
+                }
 
-            @Override
-            public void onServiceDisconnected(ComponentName name) {
-                // Noticed on the next call, through isBinderAlive or a RemoteException
+                @Override
+                public void onServiceDisconnected(ComponentName name) {
+                    // Noticed on the next call, through isBinderAlive or a RemoteException
+                }
+            };
+            // A unique instance name: clients sharing a process would replace each other's document
+            if (!context.bindIsolatedService(new Intent(context, PageRenderService.class),
+                    Context.BIND_AUTO_CREATE,
+                    // Hyphens are not allowed in instance names
+                    UUID.randomUUID().toString().replace("-", ""),
+                    context.getMainExecutor(), connection)) {
+                throw new IllegalStateException("Could not start the PDF renderer");
             }
-        };
-        if (!context.bindService(new Intent(context, PageRenderService.class), connection,
-                Context.BIND_AUTO_CREATE)) {
-            throw new IllegalStateException("Could not start the PDF renderer");
         }
         service = connected.get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     private void disconnect() {
+        unbind();
+        service = null;
+        documentLoaded = false;
+    }
+
+    private synchronized void unbind() {
         if (connection != null) {
             // Unbinding also stops Android from restarting a dead service with a growing delay
             context.unbindService(connection);
             connection = null;
         }
-        service = null;
-        documentLoaded = false;
     }
 
-    /** Half of the memory free right now, so one page cannot push other apps out. */
     private long memoryLimit() {
         if (fixedMemoryLimit > 0) {
             return fixedMemoryLimit;
         }
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         context.getSystemService(ActivityManager.class).getMemoryInfo(info);
-        return Math.max(MIN_MEMORY_LIMIT, info.availMem / 2);
+        return memoryLimitFor(info.availMem);
+    }
+
+    /**
+     * Half of the memory free right now, so one page cannot push other apps out. Ordinary pages
+     * still need some room on a busy device, but never more than is free.
+     */
+    static long memoryLimitFor(long availableBytes) {
+        return Math.max(availableBytes / 2, Math.min(MIN_MEMORY_LIMIT, availableBytes));
     }
 
     private void closeQuietly(ParcelFileDescriptor descriptor) {
